@@ -1,4 +1,3 @@
-
 name: Mini-RAG CI/CD
 
 on:
@@ -58,6 +57,7 @@ jobs:
 
           echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
           echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
+          echo "API_IMAGE=${IMAGE_NAME}:${IMAGE_TAG}" >> "$GITHUB_ENV"
 
       - name: Validate test Compose configuration
         run: |
@@ -183,7 +183,6 @@ jobs:
 
             if [ -n "$PREVIOUS_IMAGE" ]; then
               docker tag "$PREVIOUS_IMAGE" "$LOCAL_IMAGE"
-
               docker compose up -d --no-build
             fi
           }
@@ -241,4 +240,3 @@ jobs:
 
           echo "Deployment successful."
           REMOTE_SCRIPT
-
