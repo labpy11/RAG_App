@@ -1,0 +1,223 @@
+
+name: Mini-RAG CI/CD
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy this tested image to Azure VM
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: mini-rag-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Test and Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run unit tests
+        run: |
+          pytest tests/unit -v
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build API image
+        run: |
+          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+          IMAGE_TAG="sha-${GITHUB_SHA}"
+
+          docker build \
+            --file Dockerfile \
+            --tag "${IMAGE_NAME}:${IMAGE_TAG}" \
+            .
+
+          echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
+          echo "API_IMAGE=${IMAGE_NAME}:${IMAGE_TAG}" >> "$GITHUB_ENV"
+
+      - name: Validate test Compose configuration
+        run: |
+          docker compose \
+            -f docker-compose.test.yml \
+            config --quiet
+
+      - name: Start test services
+        run: |
+          docker compose \
+            -f docker-compose.test.yml \
+            up -d --wait mongodb qdrant api
+
+      - name: Run integration tests
+        env:
+          MONGODB_URI: mongodb://minirag_admin:ci-test-password@localhost:27017/?authSource=admin
+          MONGODB_DATABASE: mini_rag
+          QDRANT_URL: http://localhost:6333
+          QDRANT_TIMEOUT: "30"
+          VECTOR_DB_PROVIDER: qdrant
+          VECTOR_DB_COLLECTION: document_chunks_nemotron_1b
+          VECTOR_DB_COLLECTIONS: '[{"name":"document_chunks_nemotron_1b","dimension":2048,"distance":"cosine"},{"name":"document_chunks_lfm_350m","dimension":1024,"distance":"cosine"}]'
+          OPENAI_API_KEY: ""
+          OPENROUTER_API_KEY: ""
+        run: |
+          pytest tests/integration -v -m integration
+
+      - name: Verify API health
+        run: |
+          curl --fail --retry 10 --retry-delay 3 \
+            http://localhost:8000/api/v1/
+
+      - name: Cleanup test services
+        if: always()
+        run: |
+          docker compose \
+            -f docker-compose.test.yml \
+            down -v --remove-orphans
+
+      - name: Login to GHCR
+        if: success() && github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push tested API image
+        if: success() && github.event_name != 'pull_request'
+        run: |
+          docker push "${IMAGE_NAME}:${IMAGE_TAG}"
+
+  deploy:
+    name: Deploy to Azure VM
+    runs-on: ubuntu-latest
+
+    needs: ci
+
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.deploy == true
+
+    steps:
+      - name: Prepare SSH
+        env:
+          AZURE_SSH_KEY: ${{ secrets.AZURE_SSH_KEY }}
+          AZURE_KNOWN_HOSTS: ${{ secrets.AZURE_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$AZURE_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+          printf '%s\n' "$AZURE_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Login to GHCR on Azure
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          AZURE_HOST: ${{ secrets.AZURE_HOST }}
+          AZURE_USER: ${{ secrets.AZURE_USER }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | ssh \
+            -i ~/.ssh/id_ed25519 \
+            "$AZURE_USER@$AZURE_HOST" \
+            "docker login ghcr.io -u '$GHCR_USERNAME' --password-stdin"
+
+      - name: Deploy tested image
+        env:
+          AZURE_HOST: ${{ secrets.AZURE_HOST }}
+          AZURE_USER: ${{ secrets.AZURE_USER }}
+          IMAGE_NAME: ghcr.io/${{ github.repository }}
+          IMAGE_TAG: sha-${{ github.sha }}
+        run: |
+          ssh -i ~/.ssh/id_ed25519 \
+            "$AZURE_USER@$AZURE_HOST" \
+            "bash -s -- '$IMAGE_NAME' '$IMAGE_TAG'" <<'REMOTE_SCRIPT'
+          set -Eeuo pipefail
+
+          IMAGE_NAME="$1"
+          IMAGE_TAG="$2"
+
+          APP_DIR="/opt/mini-rag"
+          TARGET_IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
+          LOCAL_IMAGE="mini-rag-api:local"
+
+          cd "$APP_DIR"
+
+          echo "Pulling tested image..."
+          docker pull "$TARGET_IMAGE"
+
+          PREVIOUS_IMAGE=""
+          if docker image inspect "$LOCAL_IMAGE" >/dev/null 2>&1; then
+            PREVIOUS_IMAGE="mini-rag-api:rollback"
+            docker tag "$LOCAL_IMAGE" "$PREVIOUS_IMAGE"
+          fi
+
+          rollback() {
+            echo "Deployment failed. Attempting rollback..."
+
+            if [ -n "$PREVIOUS_IMAGE" ]; then
+              docker tag "$PREVIOUS_IMAGE" "$LOCAL_IMAGE"
+              docker compose up -d --no-build api
+            fi
+          }
+
+          docker tag "$TARGET_IMAGE" "$LOCAL_IMAGE"
+
+          if ! docker compose up -d --no-build api; then
+            rollback
+            exit 1
+          fi
+
+          echo "Checking application health..."
+
+          HEALTHY=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/api/v1/ >/dev/null; then
+              HEALTHY=1
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$HEALTHY" -ne 1 ]; then
+            rollback
+            exit 1
+          fi
+
+          echo "Deployment successful."
+          REMOTE_SCRIPT
+
