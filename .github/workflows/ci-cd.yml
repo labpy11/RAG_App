@@ -10,14 +10,6 @@ on:
     branches:
       - main
 
-  workflow_dispatch:
-    inputs:
-      deploy:
-        description: Deploy this tested image to Azure VM
-        required: true
-        type: boolean
-        default: false
-
 permissions:
   contents: read
   packages: write
@@ -66,7 +58,6 @@ jobs:
 
           echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
           echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
-          echo "API_IMAGE=${IMAGE_NAME}:${IMAGE_TAG}" >> "$GITHUB_ENV"
 
       - name: Validate test Compose configuration
         run: |
@@ -125,9 +116,7 @@ jobs:
 
     needs: ci
 
-    if: >-
-      github.event_name == 'workflow_dispatch' &&
-      inputs.deploy == true
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     steps:
       - name: Prepare SSH
@@ -163,6 +152,8 @@ jobs:
           IMAGE_NAME: ghcr.io/${{ github.repository }}
           IMAGE_TAG: sha-${{ github.sha }}
         run: |
+          IMAGE_NAME="${IMAGE_NAME,,}"
+
           ssh -i ~/.ssh/id_ed25519 \
             "$AZURE_USER@$AZURE_HOST" \
             "bash -s -- '$IMAGE_NAME' '$IMAGE_TAG'" <<'REMOTE_SCRIPT'
@@ -177,10 +168,11 @@ jobs:
 
           cd "$APP_DIR"
 
-          echo "Pulling tested image..."
+          echo "Pulling tested image: $TARGET_IMAGE"
           docker pull "$TARGET_IMAGE"
 
           PREVIOUS_IMAGE=""
+
           if docker image inspect "$LOCAL_IMAGE" >/dev/null 2>&1; then
             PREVIOUS_IMAGE="mini-rag-api:rollback"
             docker tag "$LOCAL_IMAGE" "$PREVIOUS_IMAGE"
@@ -191,32 +183,61 @@ jobs:
 
             if [ -n "$PREVIOUS_IMAGE" ]; then
               docker tag "$PREVIOUS_IMAGE" "$LOCAL_IMAGE"
-              docker compose up -d --no-build api
+
+              docker compose up -d --no-build
             fi
           }
 
+          echo "Updating production stack..."
+
           docker tag "$TARGET_IMAGE" "$LOCAL_IMAGE"
 
-          if ! docker compose up -d --no-build api; then
+          if ! docker compose up -d --no-build; then
             rollback
             exit 1
           fi
 
-          echo "Checking application health..."
+          echo "Checking API health..."
 
-          HEALTHY=0
+          API_HEALTHY=0
+
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8000/api/v1/ >/dev/null; then
-              HEALTHY=1
+              API_HEALTHY=1
               break
             fi
+
             sleep 5
           done
 
-          if [ "$HEALTHY" -ne 1 ]; then
+          if [ "$API_HEALTHY" -ne 1 ]; then
+            echo "API health check failed."
             rollback
             exit 1
           fi
+
+          echo "Checking Nginx health..."
+
+          NGINX_HEALTHY=0
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1/healthz >/dev/null; then
+              NGINX_HEALTHY=1
+              break
+            fi
+
+            sleep 5
+          done
+
+          if [ "$NGINX_HEALTHY" -ne 1 ]; then
+            echo "Nginx health check failed."
+            rollback
+            exit 1
+          fi
+
+          echo "Checking production containers..."
+
+          docker compose ps
 
           echo "Deployment successful."
           REMOTE_SCRIPT
