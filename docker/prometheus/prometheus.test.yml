@@ -1,0 +1,51 @@
+# Test-only Prometheus configuration for the integration stack.
+# It scrapes the same application targets as production but uses short
+# intervals so the CI job can observe healthy targets quickly. Alert rules are
+# intentionally omitted; only Prometheus-to-Alertmanager discovery is tested.
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+  scrape_timeout: 4s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - localhost:9090
+
+  - job_name: api
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - api:8000
+
+  - job_name: qdrant
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - qdrant:6333
+
+  - job_name: mongodb
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - mongodb-exporter:9216
+
+  - job_name: cadvisor
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - cadvisor:8080
+
+  - job_name: node-exporter
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - node-exporter:9100

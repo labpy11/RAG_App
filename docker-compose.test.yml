@@ -1,14 +1,54 @@
+# Production-like integration testing stack.
+#
+# This file is intentionally separate from docker-compose.yml. It never mounts
+# production data, certificates, or .env files, and every credential below is a
+# disposable test value. All services share one dedicated network and all
+# persistent state lives in project-scoped named volumes that `down -v` removes.
 
 name: mini-rag-test
+
+x-test-api-environment: &test-api-environment
+  APP_NAME: Mini-RAG
+  APP_VERSION: 0.1.0-test
+
+  OPENAI_API_KEY: ""
+  OPENROUTER_API_KEY: ""
+
+  FILE_ALLOWED_TYPES: '[".pdf",".txt",".docx"]'
+  FILE_MAX_SIZE: "10"
+  FILE_DEFAULT_CHUNK_SIZE: "512000"
+
+  MONGODB_DATABASE: mini_rag
+  MONGODB_URI: mongodb://minirag_admin:ci-test-password@mongodb:27017/?authSource=admin
+
+  CHAT_PROVIDER: openrouter
+  CHAT_MODEL: nvidia/nemotron-3.5-lightning:free
+  EMBEDDING_PROVIDER: openrouter
+  EMBEDDING_MODEL: nvidia/nemotron-3.5-embed-1b:free
+
+  LLM_CONNECT_TIMEOUT: "10"
+  LLM_READ_TIMEOUT: "60"
+  LLM_TEST_ENDPOINTS_ENABLED: "false"
+
+  VECTOR_DB_PROVIDER: qdrant
+  VECTOR_DB_COLLECTIONS: '[{"name":"document_chunks_nemotron_1b","dimension":2048,"distance":"cosine"},{"name":"document_chunks_lfm_350m","dimension":1024,"distance":"cosine"}]'
+  VECTOR_DB_COLLECTION: document_chunks_nemotron_1b
+
+  QDRANT_URL: http://qdrant:6333
+  QDRANT_TIMEOUT: "30"
+  QDRANT_API_KEY: ""
 
 services:
   mongodb:
     image: mongo:7
+    restart: "no"
     environment:
       MONGO_INITDB_ROOT_USERNAME: minirag_admin
       MONGO_INITDB_ROOT_PASSWORD: ci-test-password
     ports:
       - "127.0.0.1:27017:27017"
+    volumes:
+      - mongodb-test-data:/data/db
     networks:
       - test
     healthcheck:
@@ -28,8 +68,11 @@ services:
 
   qdrant:
     image: qdrant/qdrant:v1.20.1
+    restart: "no"
     ports:
       - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant-test-data:/qdrant/storage
     networks:
       - test
     healthcheck:
@@ -45,51 +88,21 @@ services:
       start_period: 10s
 
   api:
+    build:
+      context: .
+      dockerfile: Dockerfile
     image: ${API_IMAGE:-mini-rag-api:ci}
     restart: "no"
-    environment:
-      APP_NAME: Mini-RAG
-      APP_VERSION: 0.1.0
-
-      OPENAI_API_KEY: ""
-      OPENROUTER_API_KEY: ""
-
-      FILE_ALLOWED_TYPES: '[".pdf",".txt",".docx"]'
-      FILE_MAX_SIZE: "10"
-      FILE_DEFAULT_CHUNK_SIZE: "512000"
-
-      MONGODB_DATABASE: mini_rag
-      MONGODB_URI: mongodb://minirag_admin:ci-test-password@mongodb:27017/?authSource=admin
-
-      CHAT_PROVIDER: openrouter
-      CHAT_MODEL: nvidia/nemotron-3.5-lightning:free
-      EMBEDDING_PROVIDER: openrouter
-      EMBEDDING_MODEL: nvidia/nemotron-3.5-embed-1b:free
-
-      LLM_CONNECT_TIMEOUT: "10"
-      LLM_READ_TIMEOUT: "60"
-      LLM_TEST_ENDPOINTS_ENABLED: "false"
-
-      VECTOR_DB_PROVIDER: qdrant
-      VECTOR_DB_COLLECTIONS: '[{"name":"document_chunks_nemotron_1b","dimension":2048,"distance":"cosine"},{"name":"document_chunks_lfm_350m","dimension":1024,"distance":"cosine"}]'
-      VECTOR_DB_COLLECTION: document_chunks_nemotron_1b
-
-      QDRANT_URL: http://qdrant:6333
-      QDRANT_TIMEOUT: "30"
-      QDRANT_API_KEY: ""
-
+    environment: *test-api-environment
     ports:
       - "127.0.0.1:8000:8000"
-
     depends_on:
       mongodb:
         condition: service_healthy
       qdrant:
         condition: service_healthy
-
     networks:
       - test
-
     healthcheck:
       test:
         - CMD-SHELL
@@ -99,7 +112,187 @@ services:
       retries: 10
       start_period: 60s
 
+  nginx:
+    image: nginx:1.31.8-alpine
+    restart: "no"
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./docker/nginx/nginx.test.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - test
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q --spider http://127.0.0.1/healthz || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  mongodb-exporter:
+    image: percona/mongodb_exporter:0.55.0
+    restart: "no"
+    command:
+      - --mongodb.uri=mongodb://minirag_admin:ci-test-password@mongodb:27017/?authSource=admin
+    ports:
+      - "127.0.0.1:9216:9216"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - test
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.55.1
+    restart: "no"
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    command:
+      - --housekeeping_interval=10s
+      - --docker_only=true
+    ports:
+      - "127.0.0.1:8082:8080"
+    networks:
+      - test
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q --spider http://127.0.0.1:8080/healthz || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  node-exporter:
+    image: prom/node-exporter:v1.13.1-busybox
+    restart: "no"
+    pid: host
+    command:
+      - --path.rootfs=/host
+    volumes:
+      - /:/host:ro,rslave
+    ports:
+      - "127.0.0.1:9100:9100"
+    networks:
+      - test
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q --spider http://127.0.0.1:9100/metrics || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    restart: "no"
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.test.yml
+      - --storage.path=/alertmanager
+      - --web.listen-address=:9093
+      - --cluster.listen-address=
+    volumes:
+      - ./docker/alertmanager/alertmanager.test.yml:/etc/alertmanager/alertmanager.test.yml:ro
+      - alertmanager-test-data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks:
+      - test
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q --spider http://127.0.0.1:9093/-/healthy || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  prometheus:
+    image: prom/prometheus:v3.16.0-busybox
+    restart: "no"
+    command:
+      - --config.file=/etc/prometheus/prometheus.test.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=1h
+      - --web.listen-address=:9090
+      - --web.enable-lifecycle
+    volumes:
+      - ./docker/prometheus/prometheus.test.yml:/etc/prometheus/prometheus.test.yml:ro
+      - prometheus-test-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      api:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      alertmanager:
+        condition: service_healthy
+      node-exporter:
+        condition: service_healthy
+      cadvisor:
+        condition: service_healthy
+      mongodb-exporter:
+        condition: service_started
+    networks:
+      - test
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q --spider http://127.0.0.1:9090/-/healthy || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    restart: "no"
+    environment:
+      GF_SECURITY_ADMIN_USER: test-admin
+      GF_SECURITY_ADMIN_PASSWORD: test-admin-password
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-test-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - test
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q --spider http://127.0.0.1:3000/api/health || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+volumes:
+  mongodb-test-data:
+  qdrant-test-data:
+  prometheus-test-data:
+  alertmanager-test-data:
+  grafana-test-data:
+
 networks:
   test:
     driver: bridge
-
