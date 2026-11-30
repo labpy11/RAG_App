@@ -11,16 +11,20 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
-  group: mini-rag-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.12"
+  API_IMAGE: mini-rag-api:ci
 
 jobs:
-  ci:
-    name: Test and Build
+  unit-tests:
+    name: Unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -29,9 +33,11 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-          cache-dependency-path: requirements-dev.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: Install dependencies
         run: |
@@ -40,24 +46,54 @@ jobs:
 
       - name: Run unit tests
         run: |
-          pytest tests/unit -v
+          python -m pytest tests/unit -v
+
+  integration-tests:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      MONGODB_URI: mongodb://minirag_admin:ci-test-password@127.0.0.1:27017/?authSource=admin
+      MONGODB_DATABASE: mini_rag
+      QDRANT_URL: http://127.0.0.1:6333
+      QDRANT_TIMEOUT: "30"
+      VECTOR_DB_PROVIDER: qdrant
+      VECTOR_DB_COLLECTION: document_chunks_nemotron_1b
+      VECTOR_DB_COLLECTIONS: '[{"name":"document_chunks_nemotron_1b","dimension":2048,"distance":"cosine"},{"name":"document_chunks_lfm_350m","dimension":1024,"distance":"cosine"}]'
+      OPENAI_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build API image
-        run: |
-          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
-          IMAGE_TAG="sha-${GITHUB_SHA}"
-
-          docker build \
-            --file Dockerfile \
-            --tag "${IMAGE_NAME}:${IMAGE_TAG}" \
-            .
-
-          echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
-          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
-          echo "API_IMAGE=${IMAGE_NAME}:${IMAGE_TAG}" >> "$GITHUB_ENV"
+      - name: Build test API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          tags: ${{ env.API_IMAGE }}
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Validate test Compose configuration
         run: |
@@ -71,24 +107,39 @@ jobs:
             -f docker-compose.test.yml \
             up -d --wait mongodb qdrant api
 
-      - name: Run integration tests
-        env:
-          MONGODB_URI: mongodb://minirag_admin:ci-test-password@localhost:27017/?authSource=admin
-          MONGODB_DATABASE: mini_rag
-          QDRANT_URL: http://localhost:6333
-          QDRANT_TIMEOUT: "30"
-          VECTOR_DB_PROVIDER: qdrant
-          VECTOR_DB_COLLECTION: document_chunks_nemotron_1b
-          VECTOR_DB_COLLECTIONS: '[{"name":"document_chunks_nemotron_1b","dimension":2048,"distance":"cosine"},{"name":"document_chunks_lfm_350m","dimension":1024,"distance":"cosine"}]'
-          OPENAI_API_KEY: ""
-          OPENROUTER_API_KEY: ""
+      - name: Verify test service readiness
         run: |
-          pytest tests/integration -v -m integration
+          curl --fail --silent --show-error --retry-connrefused \
+            --retry 10 --retry-delay 3 \
+            http://127.0.0.1:6333/readyz
 
-      - name: Verify API health
+          docker compose \
+            -f docker-compose.test.yml \
+            exec -T mongodb \
+            mongosh --quiet \
+            --username minirag_admin \
+            --password ci-test-password \
+            --authenticationDatabase admin \
+            --eval "db.adminCommand('ping').ok" | grep -q 1
+
+          curl --fail --silent --show-error --retry-connrefused \
+            --retry 30 --retry-delay 3 \
+            http://127.0.0.1:8000/api/v1/
+
+          docker compose \
+            -f docker-compose.test.yml \
+            ps
+
+      - name: Run integration tests
         run: |
-          curl --fail --retry 10 --retry-delay 3 \
-            http://localhost:8000/api/v1/
+          python -m pytest tests/integration -v -m integration
+
+      - name: Dump test service logs
+        if: failure()
+        run: |
+          docker compose \
+            -f docker-compose.test.yml \
+            logs --no-color --tail=200 || true
 
       - name: Cleanup test services
         if: always()
@@ -97,146 +148,332 @@ jobs:
             -f docker-compose.test.yml \
             down -v --remove-orphans
 
-      - name: Login to GHCR
-        if: success() && github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push tested API image
-        if: success() && github.event_name != 'pull_request'
-        run: |
-          docker push "${IMAGE_NAME}:${IMAGE_TAG}"
-
   deploy:
     name: Deploy to Azure VM
     runs-on: ubuntu-latest
-
-    needs: ci
-
+    needs:
+      - unit-tests
+      - integration-tests
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment:
+      name: production
+    concurrency:
+      group: mini-rag-production
+      cancel-in-progress: false
+    timeout-minutes: 45
+
+    env:
+      BACKUP_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      DEPLOY_SHA: ${{ github.sha }}
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Prepare SSH
         env:
+          AZURE_HOST: ${{ secrets.AZURE_HOST }}
+          AZURE_USER: ${{ secrets.AZURE_USER }}
           AZURE_SSH_KEY: ${{ secrets.AZURE_SSH_KEY }}
           AZURE_KNOWN_HOSTS: ${{ secrets.AZURE_KNOWN_HOSTS }}
         run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
+          set -Eeuo pipefail
+          umask 077
 
-          printf '%s\n' "$AZURE_SSH_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
+          if [ -z "${AZURE_HOST:-}" ] || [ -z "${AZURE_USER:-}" ] || \
+             [ -z "${AZURE_SSH_KEY:-}" ] || [ -z "${AZURE_KNOWN_HOSTS:-}" ]; then
+            echo "::error::Missing required Azure deployment secrets."
+            exit 1
+          fi
 
-          printf '%s\n' "$AZURE_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
+          install -d -m 700 "$HOME/.ssh"
 
-      - name: Login to GHCR on Azure
-        env:
-          GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
-          AZURE_HOST: ${{ secrets.AZURE_HOST }}
-          AZURE_USER: ${{ secrets.AZURE_USER }}
+          printf '%s\n' "$AZURE_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          ssh-keygen -y -f "$HOME/.ssh/id_ed25519" >/dev/null
+
+          printf '%s\n' "$AZURE_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+          cat > "$HOME/.ssh/config" <<EOF
+          Host azure-vm
+            HostName $AZURE_HOST
+            HostKeyAlias $AZURE_HOST
+            User $AZURE_USER
+            IdentityFile $HOME/.ssh/id_ed25519
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking yes
+            ConnectTimeout 15
+            ServerAliveInterval 15
+            ServerAliveCountMax 4
+          EOF
+          chmod 600 "$HOME/.ssh/config"
+
+      - name: Validate deployment target
         run: |
-          printf '%s' "$GHCR_TOKEN" | ssh \
-            -i ~/.ssh/id_ed25519 \
-            "$AZURE_USER@$AZURE_HOST" \
-            "docker login ghcr.io -u '$GHCR_USERNAME' --password-stdin"
-
-      - name: Deploy tested image
-        env:
-          AZURE_HOST: ${{ secrets.AZURE_HOST }}
-          AZURE_USER: ${{ secrets.AZURE_USER }}
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
-          IMAGE_TAG: sha-${{ github.sha }}
-        run: |
-          IMAGE_NAME="${IMAGE_NAME,,}"
-
-          ssh -i ~/.ssh/id_ed25519 \
-            "$AZURE_USER@$AZURE_HOST" \
-            "bash -s -- '$IMAGE_NAME' '$IMAGE_TAG'" <<'REMOTE_SCRIPT'
           set -Eeuo pipefail
 
-          IMAGE_NAME="$1"
-          IMAGE_TAG="$2"
+          ssh azure-vm "bash -s" <<'REMOTE_SCRIPT'
+          set -Eeuo pipefail
 
           APP_DIR="/opt/mini-rag"
-          TARGET_IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
+          DEPLOY_ROOT="$HOME/.mini-rag-deploy"
+          STAGING_DIR="$DEPLOY_ROOT/staging"
+
+          if [ ! -d "$APP_DIR" ]; then
+            echo "::error::Production directory $APP_DIR does not exist."
+            exit 1
+          fi
+
+          if [ ! -f "$APP_DIR/.env" ]; then
+            echo "::error::Production .env is missing at $APP_DIR/.env."
+            exit 1
+          fi
+
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::error::Docker is not installed on the production VM."
+            exit 1
+          fi
+
+          if ! docker compose version >/dev/null 2>&1; then
+            echo "::error::Docker Compose v2 is not available on the production VM."
+            exit 1
+          fi
+
+          if ! command -v rsync >/dev/null 2>&1; then
+            echo "::error::rsync is not installed on the production VM."
+            exit 1
+          fi
+
+          if ! command -v curl >/dev/null 2>&1; then
+            echo "::error::curl is not installed on the production VM."
+            exit 1
+          fi
+
+          mkdir -p "$STAGING_DIR" "$DEPLOY_ROOT/backups"
+          echo "Production deployment target is ready."
+          REMOTE_SCRIPT
+
+      - name: Sync release to VM staging
+        run: |
+          set -Eeuo pipefail
+
+          rsync -az --delete --delay-updates \
+            --exclude='/.git/' \
+            --exclude='/.env' \
+            --exclude='/docker/mongodb/' \
+            --exclude='/docker/qdrant/' \
+            --exclude='/src/assets/files/' \
+            -e ssh \
+            ./ "azure-vm:.mini-rag-deploy/staging/"
+
+      - name: Deploy release
+        run: |
+          set -Eeuo pipefail
+
+          ssh azure-vm \
+            "BACKUP_ID='${BACKUP_ID}' DEPLOY_SHA='${DEPLOY_SHA}' bash -s" <<'REMOTE_SCRIPT'
+          set -Eeuo pipefail
+
+          APP_DIR="/opt/mini-rag"
+          DEPLOY_ROOT="$HOME/.mini-rag-deploy"
+          STAGING_DIR="$DEPLOY_ROOT/staging"
+          BACKUP_ROOT="$DEPLOY_ROOT/backups"
+          BACKUP_ID="${BACKUP_ID:?}"
+          DEPLOY_SHA="${DEPLOY_SHA:?}"
+          BACKUP_DIR="$BACKUP_ROOT/$BACKUP_ID"
+
           LOCAL_IMAGE="mini-rag-api:local"
+          ROLLBACK_IMAGE="mini-rag-api:rollback"
+          NEW_IMAGE="mini-rag-api:sha-${DEPLOY_SHA:0:12}"
+
+          DEPLOYMENT_STARTED=0
+          PREVIOUS_IMAGE_AVAILABLE=0
+
+          log() {
+            printf '\n==> %s\n' "$*"
+          }
+
+          wait_for_url() {
+            local url="$1"
+            local name="$2"
+            local attempts="${3:-12}"
+            local attempt
+
+            for ((attempt = 1; attempt <= attempts; attempt++)); do
+              if curl --fail --silent --show-error --max-time 5 "$url" >/dev/null 2>&1; then
+                echo "$name is healthy."
+                return 0
+              fi
+              sleep 5
+            done
+
+            echo "::error::$name health check failed: $url" >&2
+            return 1
+          }
+
+          wait_for_api() {
+            local attempts="${1:-36}"
+            local attempt
+
+            for ((attempt = 1; attempt <= attempts; attempt++)); do
+              if docker compose exec -T api \
+                python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/', timeout=5)" \
+                >/dev/null 2>&1; then
+                echo "API container is healthy."
+                return 0
+              fi
+              sleep 5
+            done
+
+            echo "::error::API container health check failed." >&2
+            return 1
+          }
+
+          rollback() {
+            local exit_code=$?
+            trap - ERR
+            set +e
+
+            if [ "$DEPLOYMENT_STARTED" -ne 1 ]; then
+              echo "::error::Deployment failed before production was modified."
+              exit "$exit_code"
+            fi
+
+            echo "::error::Deployment failed; rolling back to the previous release."
+
+            docker compose logs --no-color --tail=100 api nginx || true
+
+            if [ -f "$BACKUP_DIR/config.tar.gz" ]; then
+              echo "Restoring deployment configuration..."
+              if ! tar -xzf "$BACKUP_DIR/config.tar.gz" -C "$APP_DIR"; then
+                echo "::error::Failed to restore the deployment configuration backup."
+              fi
+            fi
+
+            if [ "$PREVIOUS_IMAGE_AVAILABLE" -eq 1 ] && \
+               docker image inspect "$ROLLBACK_IMAGE" >/dev/null 2>&1; then
+              echo "Restoring previous API image..."
+              if ! docker tag "$ROLLBACK_IMAGE" "$LOCAL_IMAGE"; then
+                echo "::error::Failed to restore the previous API image."
+              fi
+            else
+              echo "::error::No previous API image is available; image rollback is not possible."
+            fi
+
+            # No down/volume commands are used here. Persistent data must survive rollback.
+            docker compose up -d --no-build || true
+            docker compose up -d --no-build --force-recreate --no-deps nginx || true
+
+            if wait_for_api 24 && \
+               wait_for_url "http://127.0.0.1/api/v1/" "API through Nginx after rollback" 12 && \
+               wait_for_url "http://127.0.0.1/healthz" "Nginx after rollback" 12; then
+              echo "::warning::Rollback completed and the previous release is healthy."
+            else
+              echo "::error::Rollback health checks failed. Manual intervention is required."
+            fi
+
+            exit "$exit_code"
+          }
+
+          trap rollback ERR
+
+          if [ ! -d "$APP_DIR" ]; then
+            echo "::error::Production directory $APP_DIR does not exist."
+            exit 1
+          fi
+
+          if [ ! -f "$APP_DIR/.env" ]; then
+            echo "::error::Production .env is missing at $APP_DIR/.env."
+            exit 1
+          fi
+
+          if [ ! -d "$STAGING_DIR" ]; then
+            echo "::error::Staged release directory $STAGING_DIR does not exist."
+            exit 1
+          fi
+
+          if ! command -v rsync >/dev/null 2>&1; then
+            echo "::error::rsync is not installed on the production VM."
+            exit 1
+          fi
+
+          if ! docker compose version >/dev/null 2>&1; then
+            echo "::error::Docker Compose v2 is not available on the production VM."
+            exit 1
+          fi
 
           cd "$APP_DIR"
 
-          echo "Pulling tested image: $TARGET_IMAGE"
-          docker pull "$TARGET_IMAGE"
+          log "Backing up the current deployment configuration..."
+          mkdir -p "$BACKUP_DIR"
 
-          PREVIOUS_IMAGE=""
+          if [ -f "$APP_DIR/docker-compose.yml" ]; then
+            tar -czf "$BACKUP_DIR/config.tar.gz" -C "$APP_DIR" \
+              --exclude='docker/mongodb' \
+              --exclude='docker/qdrant' \
+              docker-compose.yml Dockerfile docker
+          fi
 
+          log "Preserving the current API image for rollback..."
           if docker image inspect "$LOCAL_IMAGE" >/dev/null 2>&1; then
-            PREVIOUS_IMAGE="mini-rag-api:rollback"
-            docker tag "$LOCAL_IMAGE" "$PREVIOUS_IMAGE"
+            docker tag "$LOCAL_IMAGE" "$ROLLBACK_IMAGE"
+            PREVIOUS_IMAGE_AVAILABLE=1
+            echo "Previous API image saved as $ROLLBACK_IMAGE."
+          else
+            echo "No previous API image found; this is the first deployment."
           fi
 
-          rollback() {
-            echo "Deployment failed. Attempting rollback..."
-
-            if [ -n "$PREVIOUS_IMAGE" ]; then
-              docker tag "$PREVIOUS_IMAGE" "$LOCAL_IMAGE"
-              docker compose up -d --no-build
-            fi
-          }
-
-          echo "Updating production stack..."
-
-          docker tag "$TARGET_IMAGE" "$LOCAL_IMAGE"
-
-          if ! docker compose up -d --no-build; then
-            rollback
-            exit 1
+          NGINX_CONFIG_CHANGED=0
+          if [ -f "$APP_DIR/docker/nginx/nginx.conf" ] && \
+             ! cmp -s "$APP_DIR/docker/nginx/nginx.conf" "$STAGING_DIR/docker/nginx/nginx.conf"; then
+            NGINX_CONFIG_CHANGED=1
           fi
 
-          echo "Checking API health..."
+          DEPLOYMENT_STARTED=1
 
-          API_HEALTHY=0
+          log "Applying the staged release..."
+          rsync -a --delete --delay-updates \
+            --exclude='/.env' \
+            --exclude='/docker/mongodb/' \
+            --exclude='/docker/qdrant/' \
+            --exclude='/src/assets/files/' \
+            "$STAGING_DIR/" "$APP_DIR/"
 
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000/api/v1/ >/dev/null; then
-              API_HEALTHY=1
-              break
-            fi
-
-            sleep 5
-          done
-
-          if [ "$API_HEALTHY" -ne 1 ]; then
-            echo "API health check failed."
-            rollback
-            exit 1
+          if [ ! -f "$APP_DIR/.env" ]; then
+            echo "::error::Production .env disappeared while applying the release." >&2
+            false
           fi
 
-          echo "Checking Nginx health..."
+          log "Validating the production Compose configuration..."
+          docker compose config --quiet
 
-          NGINX_HEALTHY=0
+          log "Building the API image..."
+          docker compose build api
+          docker tag "$LOCAL_IMAGE" "$NEW_IMAGE"
 
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1/healthz >/dev/null; then
-              NGINX_HEALTHY=1
-              break
-            fi
+          log "Starting the production stack..."
+          docker compose up -d --no-build
 
-            sleep 5
-          done
-
-          if [ "$NGINX_HEALTHY" -ne 1 ]; then
-            echo "Nginx health check failed."
-            rollback
-            exit 1
+          if [ "$NGINX_CONFIG_CHANGED" -eq 1 ]; then
+            log "Nginx configuration changed; recreating Nginx..."
+            docker compose up -d --no-build --force-recreate --no-deps nginx
           fi
 
-          echo "Checking production containers..."
+          log "Checking API container health..."
+          wait_for_api 60
+
+          log "Checking API through Nginx..."
+          wait_for_url "http://127.0.0.1/api/v1/" "API through Nginx" 12
+
+          log "Checking Nginx health..."
+          wait_for_url "http://127.0.0.1/healthz" "Nginx" 12
 
           docker compose ps
 
-          echo "Deployment successful."
+          trap - ERR
+          echo "Deployment successful: $DEPLOY_SHA"
           REMOTE_SCRIPT
